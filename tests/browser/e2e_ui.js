@@ -59,6 +59,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     const rows = () => page.$$eval('#portsTableBody tr[data-port]', trs => trs.map(t => t.dataset.port));
     check('таблица портов: 10 строк', (await rows()).length === 10, await rows());
     check('счётчик портов', await page.$eval('#portsCount', el => el.textContent) === '10');
+    check('IP из ARP показан в строке порта', (await page.$eval('#portsTableBody tr[data-port="3"]', el => el.innerText)).includes('192.0.2.50'));
     await page.click('#portsFilter button[data-filter="down"]'); await sleep(200);
     check('фильтр «Без линка» — только порт 5', JSON.stringify(await rows()) === '["5"]', await rows());
     await page.click('#portsFilter button[data-filter="alerts"]'); await sleep(200);

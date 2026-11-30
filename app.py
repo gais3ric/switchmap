@@ -203,7 +203,7 @@ def _asset_version():
     не возьмёт старые скрипты из кэша."""
     import hashlib
     h = hashlib.sha256()
-    for name in ("app.js", "ui.css", "i18n.js"):
+    for name in ("app.js", "ui.css", "i18n.js", "switch_view.js"):
         try:
             with open(os.path.join(app.static_folder, name), "rb") as f:
                 h.update(f.read())
@@ -1292,8 +1292,6 @@ def poll_switch_snmp(ip, community, port_count=None, refresh_static=True):
             if poe_idx in by_port:
                 port_status[by_port[poe_idx]]["poe"] = poe
 
-    fdb_mac = snmp_walk(ip, community, "1.3.6.1.2.1.17.4.3.1.1")
-    fdb_port = snmp_walk(ip, community, "1.3.6.1.2.1.17.4.3.1.2")
     bridge_port_data = static_walk("1.3.6.1.2.1.17.1.4.1.2")
 
     # VLAN: dot1qPvid (PVID по dot1dBasePort) и dot1qVlanStaticName (имя по VLAN ID).
@@ -1302,29 +1300,17 @@ def poll_switch_snmp(ip, community, port_count=None, refresh_static=True):
     vlan_name_data = static_walk("1.3.6.1.2.1.17.7.1.4.3.1.1")
 
     mac_to_bridge_port = {}
-    if fdb_mac and fdb_port:
-        port_by_suffix = {}
-        for oid_str, val in fdb_port:
-            suffix = ".".join(oid_str.split(".")[-6:])
-            port_by_suffix[suffix] = int(val)
-        for oid_str, val in fdb_mac:
-            suffix = ".".join(oid_str.split(".")[-6:])
-            mac_bytes = bytes(val)
-            mac_str = ":".join(f"{b:02x}" for b in mac_bytes)
-            bp = port_by_suffix.get(suffix)
-            if bp:
-                mac_to_bridge_port[mac_str] = bp
-    if not mac_to_bridge_port:
-        # Многие коммутаторы с VLAN отдают таблицу MAC только в Q-BRIDGE-MIB:
-        # dot1qTpFdbPort, индекс <fdbId>.<6 байт MAC>, значение — bridge port
-        for oid_str, val in snmp_walk(ip, community, "1.3.6.1.2.1.17.7.1.2.2.1.2"):
+    # The port column indexes the MAC directly. VLAN-aware switches may expose
+    # only part of their forwarding database through the legacy bridge table.
+    for column in ("1.3.6.1.2.1.17.4.3.1.2", "1.3.6.1.2.1.17.7.1.2.2.1.2"):
+        for oid, value in snmp_walk(ip, community, column):
             try:
-                octets = [int(x) for x in oid_str.split(".")[-6:]]
-                bp = int(val)
+                mac = bytes(map(int, oid.split(".")[-6:]))
+                bridge_port = int(value)
             except (TypeError, ValueError):
                 continue
-            if bp:
-                mac_to_bridge_port[":".join(f"{b:02x}" for b in octets)] = bp
+            if len(mac) == 6 and bridge_port > 0:
+                mac_to_bridge_port[mac.hex(":")] = bridge_port
 
     bridge_to_ifindex = {}
     if bridge_port_data:
@@ -1404,6 +1390,25 @@ def poll_switch_snmp(ip, community, port_count=None, refresh_static=True):
     # Таблицы могут покрывать разные интерфейсы. При совпадении предпочитаем современную IP-MIB.
     ip_by_mac = parse_arp(snmp_walk(ip, community, ARP_MEDIA_TABLE))
     ip_by_mac.update(parse_arp(snmp_walk(ip, community, ARP_PHYS_TABLE)))
+    # QTECH-MIB: confirmed DHCP ACK bindings, indexed by IPv4 address.
+    # Some access switches expose these even when the standard FDB is empty.
+    ack = "1.3.6.1.4.1.27514.100.13.3.20.1"
+    bindings = snmp_walk(ip, community, ack + ".2")
+    if bindings:
+        ports = {oid.removeprefix(ack + ".3."): str(value)
+                 for oid, value in snmp_walk(ip, community, ack + ".3")}
+        for oid, value in bindings:
+            addr = oid.removeprefix(ack + ".2.")
+            octets = addr.split(".")
+            if len(octets) != 4 or not all(x.isdecimal() and int(x) <= 255 for x in octets):
+                continue
+            mac = snmp_value_text(value).strip().lower().replace("-", ":")
+            if not re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", mac):
+                continue
+            ip_by_mac.setdefault(mac, addr)
+            index = ports.get(addr)
+            if index in port_status:
+                mac_to_ifindex.setdefault(mac, index)
     _last_arp[ip] = ip_by_mac
 
     hostnames = resolve_hostnames(ip_by_mac.get(mac, "") for mac in mac_to_ifindex)
@@ -2808,6 +2813,7 @@ def poll_switch_and_log_events(switch_id, full=False):
             # PoE кладём в снимок, чтобы окно статистики показывало его без нового SNMP-опроса
             if info.get("poe"):
                 snap["poe"] = info["poe"]
+            snap["device_ips"] = sorted({d["ip"] for d in info.get("devices", []) if d.get("ip")})
             snap.update({"port": info.get("port"), "alias": info.get("alias") or "",
                          "speed": info.get("speed") or 0})
 
@@ -3281,7 +3287,7 @@ def api_port_load(switch_id):
             "up": bool(info.get("up")), "speed": info.get("speed") or 0,
             "in_mbps": info.get("in_mbps"), "out_mbps": info.get("out_mbps"), "util": info.get("util"),
             "errors_delta": info.get("errors_delta"), "alerts": info.get("alerts") or {},
-            "time": info.get("load_time")
+            "device_ips": info.get("device_ips", []), "time": info.get("load_time")
         }
     return jsonify({"util_threshold": get_settings()["alert_util_percent"], "ports": ports})
 

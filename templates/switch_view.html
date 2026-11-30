@@ -144,11 +144,11 @@ body:has(#editIndicator.active) .schema-hint { display: block; animation: fade-d
 /* Загрузка, линк, выделение, подсветка */
 .load-bar { position: absolute; left: 2px; bottom: 2px; height: 3px; border-radius: 2px; z-index: 3; pointer-events: none; transition: width var(--dur-3) var(--ease); }
 .port.load-high { outline: 2px solid var(--load-4); outline-offset: 1px; }
-.port.link-down { opacity: .5; filter: saturate(.3); }
+.port.link-down { opacity: .5; }
 .port.port-selected { outline: 2px solid var(--accent); outline-offset: 2px; }
-.port.port-highlight { animation: port-pulse 1s ease-in-out infinite; outline-offset: 2px; z-index: 5; }
-@keyframes port-pulse { 0%, 100% { outline: 3px solid var(--accent); } 50% { outline: 3px solid var(--text); } }
-.port.vlan-dimmed { opacity: .18; filter: grayscale(70%); }
+.port.port-highlight { outline: 3px solid var(--accent); outline-offset: 2px; animation: port-pulse 1.4s ease-in-out infinite; z-index: 5; }
+@keyframes port-pulse { 0%, 100% { outline-offset: 2px; } 50% { outline-offset: 5px; } }
+.port.vlan-dimmed { opacity: .18; }
 
 .vlan-tag {
     position: absolute; top: 3px; right: 3px; z-index: 2;
@@ -716,5 +716,5 @@ const SAVED_DEVICES = {
 // pdfmake: адреса и контрольные суммы — с сервера (app.VENDOR_SCRIPTS)
 const PDFMAKE_SCRIPTS = {{ [vendor_script.pdfmake, vendor_script.pdfmake_fonts]|tojson }};
 </script>
-<script src="/static/switch_view.js"></script>
+<script src="/static/switch_view.js?v={{ asset_v }}"></script>
 {% endblock %}

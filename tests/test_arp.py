@@ -29,7 +29,8 @@ def switch(fdb):
         data[f"1.3.6.1.2.1.17.4.3.1.2.{sfx(mac)}"] = bp
     return data
 
-ACCESS = switch([(DEV, 3)])                     # QTech доступа: свой ARP пустой
+ACCESS = switch([((2, 0, 0, 0, 0, 9), 1)])                     # QTech доступа: свой ARP пустой
+ACCESS[f"1.3.6.1.2.1.17.7.1.2.2.1.2.10.{sfx(DEV)}"] = 3
 GATEWAY = switch([(DEV, 1)])                    # шлюз видит устройство через uplink
 # Старый ARP содержит запись другого VLAN, нужный MAC есть только в ipNetToPhysical.
 GATEWAY[f"{m.ARP_MEDIA_TABLE}.101.10.0.6.1"] = b"\x02\xaa\xbb\xcc\xdd\x02"
@@ -77,6 +78,8 @@ r = m.poll_switch_and_log_events(1)
 d = dev_on_port3(r)
 check("следующий опрос: IP и имя подставлены из общей таблицы", d.get("ip") == "10.0.5.77" and d.get("hostname") == "pc-buh-01", d)
 
+check("IP сохранён для таблицы портов", m.load_port_snapshot(1)["3"]["device_ips"] == ["10.0.5.77"])
+
 # Свой ARP коммутатора важнее общего
 ACCESS[f"1.3.6.1.2.1.4.22.1.2.5.10.0.5.99"] = bytes(DEV)
 r = m.poll_switch_and_log_events(1)
@@ -91,6 +94,16 @@ m.poll_switch_and_log_events(1)
 with sqlite3.connect(m.DB) as conn:
     left = conn.execute("SELECT COUNT(*) FROM arp_table").fetchone()[0]
 check(f"запись старше {m.ARP_KEEP_DAYS} дней удаляется", left == 0, left)
+
+# No gateway or FDB entry: the Qtech ACK row supplies MAC, address and port.
+ACCESS.clear()
+ACCESS.update(switch([]))
+ack = "1.3.6.1.4.1.27514.100.13.3.20.1"
+ACCESS[ack + ".2.192.0.2.19"] = b"02-AA-BB-CC-DD-11"
+ACCESS[ack + ".3.192.0.2.19"] = 3
+device = dev_on_port3(m.poll_switch_and_log_events(1))
+check("Qtech DHCP ACK без FDB и шлюза", device.get("mac") == "02:aa:bb:cc:dd:11"
+      and device.get("ip") == "192.0.2.19", device)
 
 print(f"\nИТОГО: {'провалено ' + str(len(fails)) if fails else 'все проверки пройдены'}")
 sys.exit(1 if fails else 0)

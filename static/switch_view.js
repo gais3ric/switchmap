@@ -555,6 +555,7 @@ function portInfoLines(portNum) {
     const info = portLoad[portNum];
     if (!info) return [];
     const lines = [];
+    if (info.device_ips?.length) lines.push(info.device_ips.join(", "));
     if (info.alias) lines.push(`«${info.alias}»`);
     lines.push([info.name, formatPortSpeed(info.speed)].filter(Boolean).join(' · '));
     if (!info.up) {
@@ -679,7 +680,7 @@ function renderPortsTable() {
         return `<tr data-port="${escapeAttr(port)}" title="${escapeAttr(t('Показать на схеме'))}">
             <td class="port-no">${escapeHtml(port)}</td>
             <td class="ifname">${escapeHtml(p.name || '')}</td>
-            <td class="desc">${desc}</td>
+            <td class="desc">${desc}${(p.device_ips || []).map(ip => `<small>${escapeHtml(ip)}</small>`).join('')}</td>
             <td>${status}</td>
             <td class="col-optional num">${formatPortSpeed(p.speed) || '—'}</td>
             <td>${util}</td>
@@ -699,25 +700,27 @@ document.getElementById('portsFilter')?.addEventListener('click', e => {
     renderPortsTable();
 });
 
-document.getElementById('portsTableBody')?.addEventListener('click', e => {
-    const row = e.target.closest('tr[data-port]');
-    if (!row) return;
-    const el = document.querySelector(`.port[data-type='switch'][data-port="${CSS.escape(row.dataset.port)}"]`);
-    if (!el) return;
-    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'smooth' });
-    el.classList.add('port-highlight');
-    setTimeout(() => el.classList.remove('port-highlight'), 3000);
-});
-
-// Ссылка вида /switch/1?port=5 (из поиска или события) — подсвечиваем порт
-function highlightPortFromUrl() {
-    const port = new URLSearchParams(location.search).get('port');
-    if (!port) return;
+let portHighlightTimer;
+function showPortOnRack(port, duration) {
     const el = document.querySelector(`.port[data-type='switch'][data-port="${CSS.escape(port)}"]`);
     if (!el) return;
+    clearTimeout(portHighlightTimer);
+    document.querySelector('.port-highlight')?.classList.remove('port-highlight');
+    tooltip.style.opacity = 0;
     el.classList.add('port-highlight');
-    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'smooth' });
-    setTimeout(() => el.classList.remove('port-highlight'), 8000);
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    el.scrollIntoView({ block: 'center', inline: 'center', behavior: reduced ? 'instant' : 'smooth' });
+    portHighlightTimer = setTimeout(() => el.classList.remove('port-highlight'), duration);
+}
+
+document.getElementById('portsTableBody')?.addEventListener('click', e => {
+    const row = e.target.closest('tr[data-port]');
+    if (row) showPortOnRack(row.dataset.port, 3000);
+});
+
+function highlightPortFromUrl() {
+    const port = new URLSearchParams(location.search).get('port');
+    if (port) showPortOnRack(port, 8000);
 }
 
 function renderConnectionsList() {
@@ -1568,7 +1571,7 @@ async function loadHealthHistory() {
         const ctx = document.getElementById('healthChart').getContext('2d');
         const series = (label, key, color, soft, axis) => ({
             label, data: points.map(d => d[key]), borderColor: color, backgroundColor: soft,
-            tension: 0.3, fill: true, spanGaps: true, pointRadius: points.length > 60 ? 0 : 3, yAxisID: axis
+            tension: 0.3, fill: true, spanGaps: true, pointRadius: chartPointRadius, yAxisID: axis
         });
         healthChart = new Chart(ctx, {
             type: 'line',
@@ -1664,7 +1667,12 @@ function parseServerTime(ts) {
     return new Date(String(ts).replace(' ', 'T'));
 }
 
-// Подписи оси X: время; за несколько дней — дата и время; для суточных корзин — только дата
+// Одиночный замер после пропусков виден даже в длинном ряду без маркеров.
+function chartPointRadius({ dataset, dataIndex }) {
+    const values = dataset.data;
+    return values.length <= 60 || (values[dataIndex - 1] == null && values[dataIndex + 1] == null) ? 3 : 0;
+}
+
 function formatTimeLabels(timestamps, bucketSec = 0) {
     const dates = timestamps.map(parseServerTime);
     if (bucketSec >= 86400) {
@@ -1747,7 +1755,7 @@ async function loadPortTraffic() {
         }
 
         const CT = chartTheme();
-        const pointRadius = points.length > 60 ? 0 : 3;
+        const pointRadius = chartPointRadius;
         const datasets = [
             {
                 label: bucketed ? t('Входящий, среднее, {name}', { name: unit.name }) : t('Входящий, {name}', { name: unit.name }),
@@ -1908,7 +1916,7 @@ async function refreshStatsData() {
         if (result && result.error) {
             notify(t('Ошибка SNMP-опроса: ') + result.error, 'error');
         }
-        await loadStatsData();
+        await Promise.all([loadStatsData(), loadPortLoad()]);
     } catch (error) {
         console.error('Error refreshing stats:', error);
         notify(t('Ошибка при обновлении данных'), 'error');

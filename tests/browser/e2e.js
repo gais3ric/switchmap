@@ -64,6 +64,20 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     check('время последнего опроса', (await text('#statsLastPoll')).startsWith('Последний опрос'), await text('#statsLastPoll'));
     check('график здоровья построен', await page.evaluate(() => !!Chart.getChart('healthChart')));
     check('подсказка истории скрыта', await hidden('#healthEmpty'));
+    check('Одиночный замер виден после периода без данных', await page.evaluate(() => {
+        const chart = Chart.getChart('healthChart');
+        const original = chart.data.datasets[0].data;
+        const labels = chart.data.labels;
+        chart.data.labels = Array.from({length: 72}, (_, i) => String(i));
+        chart.data.datasets[0].data = [...Array(71).fill(null), 17];
+        chart.update('none');
+        const point = chart.getDatasetMeta(0).data[71];
+        const visible = !point.skip && point.options.radius > 0;
+        chart.data.datasets[0].data = original;
+        chart.data.labels = labels;
+        chart.update('none');
+        return visible;
+    }));
     const opts = await page.$$eval('#portSelectStats option', os => os.map(o => o.value));
     check('в списке 9 портов + заглушка', opts.length === 10, opts);
     const poe = await page.$$eval('#poeGrid .poe-port', cs => cs.map(c => c.innerText.replace(/\s+/g, ' ').trim()));
@@ -128,12 +142,23 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 
     await page.click('button[data-click="openStatsModal"]');
     await sleep(500);
-    await page.mouse.click(700, 450); // внутри окна
+    await page.click('.stats-modal-header h3, .stats-modal-header h2'); // внутри окна
     await sleep(200);
     check('клик внутри окна не закрывает его', await visible());
     await page.click('.stats-modal-close');
     await sleep(200);
     check('крестик закрывает окно', !(await visible()));
+
+    await page.evaluate(() => loadPortLoad());
+    await page.waitForSelector('#portsTableBody tr[data-port="3"]');
+    await page.click('#portsTableBody tr[data-port="3"]');
+    await page.click('#portsTableBody tr[data-port="4"]');
+    await sleep(600);
+    check('При переходе между портами анимируется только выбранный порт', await page.evaluate(() => {
+        const ports = document.querySelectorAll('.port-highlight');
+        return ports.length === 1 && ports[0].dataset.port === '4' &&
+            ports[0].getAnimations().some(animation => animation.playState === 'running');
+    }));
 
     // ── 7. Двойное открытие не плодит таймеры
     await page.evaluate(() => { openStatsModal(); openStatsModal(); });
