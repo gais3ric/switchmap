@@ -36,6 +36,7 @@ BACKEND = [
     ("health", "test_health.py", [], False),
     ("ping", "test_ping.py", [], False),
     ("cisco_vlan", "test_cisco_vlan.py", [], False),
+    ("arp", "test_arp.py", [], False),
     ("live", "test_live.py", [], True),
     ("import", "test_import.py", [], True),
 ]

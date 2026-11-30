@@ -558,6 +558,16 @@ def create_stats_tables(c):
         """)
     c.execute("CREATE INDEX IF NOT EXISTS idx_mac_table_mac ON mac_table (mac)")
     c.execute("CREATE INDEX IF NOT EXISTS idx_mac_table_ip ON mac_table (ip)")
+    # Общая таблица ARP сети: IP устройства по MAC — со всех опрашиваемых коммутаторов и маршрутизаторов.
+    # Коммутатор доступа знает IP лишь тех, кто обращался к нему самому, а шлюз — всех устройств сети.
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS arp_table (
+            mac TEXT PRIMARY KEY,
+            ip TEXT,
+            switch_id INTEGER,
+            last_seen TEXT
+        )
+        """)
 
     # SNMPv3 и состояние оповещений по коммутатору; детали и номер порта у событий
     _add_column(c, "switches", "snmp_version", "TEXT DEFAULT '2c'")
@@ -1044,6 +1054,38 @@ def _snmp_auth_key(auth):
     return (auth.version, auth.community, getattr(auth, "user", ""), getattr(auth, "context", ""))
 
 
+ARP_MEDIA_TABLE = "1.3.6.1.2.1.4.22.1.2"  # ipNetToMediaPhysAddress
+ARP_PHYS_TABLE = "1.3.6.1.2.1.4.35.1.4"  # ipNetToPhysicalPhysAddress (IP-MIB, RFC 4293)
+ARP_KEEP_DAYS = 7  # запись ARP, которую столько не видели ни на одном коммутаторе, забывается
+_last_arp = {}  # IP коммутатора → {MAC: IP} из его таблицы ARP за последний опрос
+
+
+def parse_arp(rows):
+    """Строки ipNetToMedia и IPv4-строки ipNetToPhysical → {MAC: IPv4}."""
+    out = {}
+    for oid_str, val in rows or []:
+        oid = oid_str.lstrip(".")
+        if oid.startswith(ARP_MEDIA_TABLE + "."):
+            index = oid[len(ARP_MEDIA_TABLE) + 1:].split(".")
+            valid = len(index) == 5
+        elif oid.startswith(ARP_PHYS_TABLE + "."):
+            index = oid[len(ARP_PHYS_TABLE) + 1:].split(".")
+            valid = len(index) == 7 and index[1:3] == ["1", "4"]
+        else:
+            continue
+        if not valid or not index[0].isdigit() or isinstance(val, int):
+            continue
+        try:
+            mac = bytes(val)
+            octets = [int(x) for x in index[-4:]]
+        except (TypeError, ValueError):
+            continue
+        if len(mac) != 6 or mac == b"\x00" * 6 or mac[0] & 1 or not all(0 <= o <= 255 for o in octets):
+            continue
+        out[":".join(f"{b:02x}" for b in mac)] = ".".join(map(str, octets))
+    return out
+
+
 def snmp_vlan_auth(auth, vlan):
     """Доступ к данным одного VLAN на Cisco: community@VLAN (v2c) или контекст vlan-N (v3).
     None — если в SNMPv3 контекст уже задан вручную (тогда опрашиваем как настроено)."""
@@ -1253,7 +1295,6 @@ def poll_switch_snmp(ip, community, port_count=None, refresh_static=True):
     fdb_mac = snmp_walk(ip, community, "1.3.6.1.2.1.17.4.3.1.1")
     fdb_port = snmp_walk(ip, community, "1.3.6.1.2.1.17.4.3.1.2")
     bridge_port_data = static_walk("1.3.6.1.2.1.17.1.4.1.2")
-    arp_data = snmp_walk(ip, community, "1.3.6.1.2.1.4.22.1.2")
 
     # VLAN: dot1qPvid (PVID по dot1dBasePort) и dot1qVlanStaticName (имя по VLAN ID).
     # Раньше здесь по ошибке опрашивался 1.0.8802.1.1.2.1.4.1.1.5 — это LLDP chassis ID соседей.
@@ -1360,14 +1401,10 @@ def poll_switch_snmp(ip, community, port_count=None, refresh_static=True):
             ifindex = bridge_to_ifindex.get(bp, str(bp))
             port_vlan[ifindex] = {"id": vlan_id, "name": vlan_names.get(vlan_id, "")}
 
-    ip_by_mac = {}
-    if arp_data:
-        for oid_str, val in arp_data:
-            parts = oid_str.split(".")
-            device_ip = ".".join(parts[-4:])
-            mac_bytes = bytes(val)
-            mac_str = ":".join(f"{b:02x}" for b in mac_bytes)
-            ip_by_mac[mac_str] = device_ip
+    # Таблицы могут покрывать разные интерфейсы. При совпадении предпочитаем современную IP-MIB.
+    ip_by_mac = parse_arp(snmp_walk(ip, community, ARP_MEDIA_TABLE))
+    ip_by_mac.update(parse_arp(snmp_walk(ip, community, ARP_PHYS_TABLE)))
+    _last_arp[ip] = ip_by_mac
 
     hostnames = resolve_hostnames(ip_by_mac.get(mac, "") for mac in mac_to_ifindex)
     port_devices = {}
@@ -1488,8 +1525,18 @@ def _h_mikrotik_temp(walk):
     return raw / 10 if raw and raw > 150 else raw
 
 
+QTECH_HEALTH = "1.3.6.1.4.1.27514.100.1.11"  # QTECH-MIB, Zabbix QTech QSW by SNMP
+
+
+def _h_qtech_ram(walk):
+    used = _snmp_index_values(walk(QTECH_HEALTH + ".7")).get("0")
+    total = _snmp_index_values(walk(QTECH_HEALTH + ".6")).get("0")
+    return used / total * 100 if used is not None and total and 0 <= used <= total else None
+
+
 HEALTH_SOURCES = {
     "cpu": [
+        ("qtech", lambda w: _snmp_index_values(w(QTECH_HEALTH + ".10")).get("0")),
         ("cisco", _h_cisco_cpu),
         ("host-resources", lambda w: _h_avg(w, "1.3.6.1.2.1.25.3.3.1.2")),
         ("juniper", lambda w: _h_max_nonzero(w, "1.3.6.1.4.1.2636.3.1.13.1.8")),
@@ -1501,6 +1548,7 @@ HEALTH_SOURCES = {
         ("tplink", lambda w: _h_avg(w, "1.3.6.1.4.1.11863.6.4.1.1.1.1.3")),
     ],
     "mem": [
+        ("qtech", _h_qtech_ram),
         ("cisco", _h_cisco_mem),
         ("host-resources", _h_host_mem),
         ("juniper", lambda w: _h_max_nonzero(w, "1.3.6.1.4.1.2636.3.1.13.1.11")),
@@ -1512,6 +1560,7 @@ HEALTH_SOURCES = {
         ("tplink", lambda w: _h_avg(w, "1.3.6.1.4.1.11863.6.4.1.2.1.1.2")),
     ],
     "temp": [
+        ("qtech", lambda w: _snmp_index_values(w(QTECH_HEALTH + ".9")).get("0")),
         ("cisco", lambda w: _h_max_nonzero(w, "1.3.6.1.4.1.9.9.13.1.3.1.3", 150)),
         ("cisco-sensor", lambda w: _h_entity_sensor_temp(w, "1.3.6.1.4.1.9.9.91.1.1.1.1")),
         ("entity-sensor", lambda w: _h_entity_sensor_temp(w, "1.3.6.1.2.1.99.1.1.1")),
@@ -1547,7 +1596,7 @@ def poll_switch_health(ip, community):
             except Exception as e:
                 log.debug(_s("Показатель {metric} ({source}) не разобран: {error}", metric=metric, source=name, error=e))
                 value = None
-            if value is not None and value > 0:
+            if value is not None and (value > 0 or (name == "qtech" and (metric == "temp" or value == 0))):
                 health[field] = round(min(value, 100.0) if metric != "temp" else value, 1)
                 found = name
                 break
@@ -1706,6 +1755,40 @@ def evaluate_health_alerts(health, prev_state, settings, now):
             state.pop(key, None)
             events.append({**base, "event_type": f"{key}_ok", "details": _s("{label} вернулась в норму: {value:.0f}{unit}", label=label, value=value, unit=unit)})
     return state, events
+
+
+def apply_network_arp(switch_id, result, arp, now):
+    """Запоминает ARP коммутатора в общей таблице сети и подставляет IP устройствам, у которых его нет:
+    IP, известный любому опрашиваемому коммутатору или маршрутизатору, виден и на коммутаторе доступа."""
+    with sqlite3.connect(DB, timeout=DB_TIMEOUT) as conn:
+        if arp:
+            conn.executemany("""INSERT INTO arp_table (mac, ip, switch_id, last_seen) VALUES (?, ?, ?, ?)
+                                ON CONFLICT(mac) DO UPDATE SET ip=excluded.ip, switch_id=excluded.switch_id,
+                                last_seen=excluded.last_seen""",
+                             [(mac, addr, switch_id, now) for mac, addr in arp.items()])
+            # Поиск по IP находит устройства на любом коммутаторе сразу, не дожидаясь их следующего опроса
+            conn.executemany("UPDATE mac_table SET ip=? WHERE mac=? AND (ip IS NULL OR ip='')",
+                             [(addr, mac) for mac, addr in arp.items()])
+        conn.execute("DELETE FROM arp_table WHERE last_seen < datetime(?, ?)", (now, f"-{ARP_KEEP_DAYS} days"))
+        missing = sorted({dev["mac"].lower() for info in result.values() if isinstance(info, dict)
+                          for dev in info.get("devices") or [] if dev.get("mac") and not dev.get("ip")})
+        known = {}
+        for i in range(0, len(missing), 500):
+            chunk = missing[i:i + 500]
+            known.update(conn.execute(f"SELECT mac, ip FROM arp_table WHERE mac IN ({','.join('?' * len(chunk))})",
+                                      chunk).fetchall())
+        conn.commit()
+    if not known:
+        return
+    hostnames = resolve_hostnames(set(known.values()))
+    for info in result.values():
+        if not isinstance(info, dict):
+            continue
+        for dev in info.get("devices") or []:
+            addr = known.get((dev.get("mac") or "").lower())
+            if addr and not dev.get("ip"):
+                dev["ip"] = addr
+                dev["hostname"] = dev.get("hostname") or hostnames.get(addr, "")
 
 
 def update_mac_table(switch_id, result, now):
@@ -2484,7 +2567,7 @@ def update_switch(switch_id):
 
 
 # Таблицы, где хранятся данные коммутатора
-SWITCH_TABLES = ("devices", "port_events", "port_traffic", "switch_health", "poe_status", "mac_table",
+SWITCH_TABLES = ("devices", "port_events", "port_traffic", "switch_health", "poe_status", "mac_table", "arp_table",
                  "port_traffic_hourly", "switch_health_hourly")
 
 
@@ -2697,6 +2780,9 @@ def poll_switch_and_log_events(switch_id, full=False):
             _lldp_cache[switch_id] = (time.time(), ip, poll_switch_lldp(ip, auth))
         except Exception as e:
             log.warning(_s("LLDP {ip}: {error}", ip=ip, error=e))
+    arp = _last_arp.pop(ip, None)
+    if isinstance(result, dict) and "error" not in result:
+        apply_network_arp(switch_id, result, arp, now)
 
     if isinstance(result, dict) and "error" not in result:
         settings = get_settings()

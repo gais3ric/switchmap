@@ -20,7 +20,7 @@ Un switch recuerda las direcciones MAC de los dispositivos que ve en cada puerto
 
 - un dispositivo solo se encuentra si estaba en la red durante el último sondeo;
 - con el sondeo periódico activado, los datos se actualizan solos.
-- La **dirección IP y el nombre** solo se conocen si el switch conoce la IP del dispositivo. Un switch normal (de capa 2) solo conoce las IP de los equipos que se comunicaron con el propio switch, por lo que lo más fiable es buscar por **dirección MAC**.
+- SwitchMap obtiene la **dirección IP y el nombre** de las tablas ARP de todos los switches sondeados. Un switch normal (de capa 2) solo conoce las IP de los equipos que se comunicaron con el propio switch, mientras que la **puerta de enlace de la red** (un router o switch de capa 3) las conoce todas. Añada la puerta de enlace a SwitchMap (basta con SNMP de solo lectura) y las IP aparecerán en los dispositivos de todos los switches tras su siguiente sondeo.
 
 Un dispositivo que debe encontrarse siempre (incluso apagado) se puede **asignar a un puerto** a mano: vea [Mapa de puertos](/help/port-map#devices).
 
